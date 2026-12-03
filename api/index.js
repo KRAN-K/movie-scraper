@@ -156,37 +156,72 @@ async function fetchQuality(id, season, episode, quality, req, res) {
     redirect: 'error',
     signal: AbortSignal.timeout(12000)
   });
-  if (!response.ok) throw new Error('Stream lookup failed');
-  const data = await response.json();
-  const mediaUrl = validateMediaUrl(data?.stream?.qualities?.[quality]?.url);
-  if (!mediaUrl || data?.stream?.qualities?.[quality]?.requiresProxy !== true) {
-    throw new Error('Quality is not available');
+  if (!response.ok) {
+    console.warn('[stream-proxy] provider lookup failed', { status: response.status });
+    throw new Error('Stream lookup failed');
   }
+  const data = await response.json();
+  const qualities = data?.stream?.qualities;
+  const qualityOrder = ['720', '480', '360'];
+  const requestedIndex = qualityOrder.indexOf(quality);
+  const candidates = qualityOrder.slice(requestedIndex < 0 ? 0 : requestedIndex)
+    .filter(candidate => qualities?.[candidate]?.type === 'mp4' &&
+      qualities[candidate]?.requiresProxy === true &&
+      validateMediaUrl(qualities[candidate]?.url));
+
+  if (!candidates.length) throw new Error('No authorized MP4 quality is available');
 
   const headers = { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA, Accept: '*/*' };
   const range = req.headers.range;
   if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
-  await new Promise((resolve, reject) => {
-    const upstreamReq = https.get(mediaUrl, { headers }, upstream => {
-      if (upstream.statusCode >= 300 && upstream.statusCode < 400) {
-        upstream.resume();
-        res.statusCode = 502;
-        res.end('Media redirect rejected');
-        return resolve();
-      }
-      res.statusCode = [200, 206, 416].includes(upstream.statusCode) ? upstream.statusCode : 502;
-      res.setHeader('Content-Type', 'video/mp4');
-      for (const name of ['content-length', 'content-range', 'accept-ranges']) {
-        if (upstream.headers[name]) res.setHeader(name, upstream.headers[name]);
-      }
-      res.setHeader('Cache-Control', 'private, no-store');
-      upstream.on('error', reject);
-      upstream.on('end', resolve);
-      upstream.pipe(res);
-    });
-    upstreamReq.setTimeout(15000, () => upstreamReq.destroy(new Error('Media request timed out')));
-    upstreamReq.on('error', reject);
-  });
+
+  let lastFailure = 'upstream_unavailable';
+  for (const candidateQuality of candidates) {
+    const mediaUrl = validateMediaUrl(qualities[candidateQuality].url);
+    try {
+      const outcome = await new Promise((resolve, reject) => {
+        const upstreamReq = https.get(mediaUrl, { headers }, upstream => {
+          const status = upstream.statusCode || 0;
+          if (status >= 300 && status < 400) {
+            upstream.resume();
+            console.warn('[stream-proxy] media redirect rejected', { quality: candidateQuality, status });
+            return resolve({ usable: false, failure: 'redirect_rejected' });
+          }
+          if (status !== 200 && status !== 206) {
+            upstream.resume();
+            console.warn('[stream-proxy] media upstream status rejected', { quality: candidateQuality, status });
+            return resolve({ usable: false, failure: `http_${status || 'unknown'}` });
+          }
+
+          res.statusCode = status;
+          res.setHeader('Content-Type', 'video/mp4');
+          for (const name of ['content-length', 'content-range', 'accept-ranges']) {
+            if (upstream.headers[name]) res.setHeader(name, upstream.headers[name]);
+          }
+          res.setHeader('Cache-Control', 'private, no-store');
+          upstream.on('error', reject);
+          res.on('error', reject);
+          res.once('finish', () => resolve({ usable: true }));
+          upstream.pipe(res);
+        });
+        upstreamReq.setTimeout(15000, () => upstreamReq.destroy(new Error('Media request timed out')));
+        upstreamReq.on('error', reject);
+      });
+      if (outcome.usable) return;
+      lastFailure = outcome.failure;
+    } catch (error) {
+      lastFailure = error?.code === 'ETIMEDOUT' || /timed out/i.test(error?.message || '')
+        ? 'timeout' : 'network_error';
+      console.warn('[stream-proxy] media request failed', { quality: candidateQuality, failure: lastFailure });
+      if (res.headersSent || res.destroyed) throw error;
+    }
+  }
+
+  console.warn('[stream-proxy] all authorized qualities failed', { attempted: candidates.length, failure: lastFailure });
+  if (!res.headersSent) {
+    res.statusCode = 502;
+    res.end('Media source unavailable');
+  }
 }
 
 module.exports = async function handler(req, res) {
