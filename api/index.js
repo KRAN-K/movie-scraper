@@ -78,9 +78,29 @@ async function getStream(id, season, episode) {
         `${key}:${Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value}`
       ).join(',')
     : 'none';
+  const qualities = data?.stream?.qualities;
+  const qualityKeys = qualities && typeof qualities === 'object'
+    ? Object.keys(qualities).slice(0, 12)
+    : [];
+  const qualityShape = qualityKeys.map(key => {
+    const value = qualities[key];
+    if (Array.isArray(value)) {
+      const first = value[0];
+      const firstShape = first && typeof first === 'object' && !Array.isArray(first)
+        ? Object.entries(first).slice(0, 12).map(([k, v]) => `${k}:${Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v}`).join(',')
+        : (first === null ? 'null' : typeof first);
+      return `${key}:array(first:${firstShape})`;
+    }
+    if (value && typeof value === 'object') {
+      const fields = Object.entries(value).slice(0, 12)
+        .map(([k, v]) => `${k}:${Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v}`).join(',');
+      return `${key}:object(${fields})`;
+    }
+    return `${key}:${value === null ? 'null' : typeof value}`;
+  }).join(';') || 'none';
   const encryptedEnvelope = data?.encrypted === true || typeof data?.data === 'string';
   throw new Error(
-    `Vidlink response has no supported playlist (HTTP ${res.status}; top-level keys: ${keys || 'none'}; data keys: ${nestedKeys}; stream type: ${streamType}; stream keys: ${streamKeys}; stream value types: ${streamValueTypes}; encrypted envelope: ${encryptedEnvelope})`
+    `Vidlink response has no supported playlist (HTTP ${res.status}; top-level keys: ${keys || 'none'}; data keys: ${nestedKeys}; stream type: ${streamType}; stream keys: ${streamKeys}; stream value types: ${streamValueTypes}; quality shape: ${qualityShape}; encrypted envelope: ${encryptedEnvelope})`
   );
 }
 
