@@ -129,14 +129,8 @@ function proxyMedia(req, res, params) {
     return res.end('Invalid stream request');
   }
 
-  getStream(id, season, episode).then(stream => {
-    if (!stream.proxied || !stream.url || !QUALITIES.has(quality)) {
-      res.statusCode = 502;
-      return res.end('Requested proxied stream is unavailable');
-    }
-    // Re-resolve the requested quality rather than accepting any caller URL.
-    return fetchQuality(id, season, episode, quality, req, res);
-  }).catch(() => {
+  // Resolve provider qualities once. The caller supplies identifiers only; no media URL is trusted.
+  fetchQuality(id, season, episode, quality, req, res).catch(() => {
     if (!res.headersSent) {
       res.statusCode = 502;
       res.end('Media source unavailable');
