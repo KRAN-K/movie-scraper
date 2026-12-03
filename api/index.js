@@ -9,6 +9,7 @@ const ORIGIN = 'https://vidlink.pro';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124';
 const MEDIA_HOSTS = new Set(['bcdn.hakunaymatata.com']);
 const QUALITIES = new Set(['360', '480', '720']);
+const { isValidRangeHeader, isAllowedMediaContentType, isPlausibleMediaChunk, selectAuthorizedQualities, isUnsatisfiedContentRange } = require('./media-validation');
 
 let bootPromise = null;
 function bootWasm() {
@@ -156,18 +157,13 @@ async function fetchQuality(id, season, episode, quality, req, res) {
   }
   const data = await response.json();
   const qualities = data?.stream?.qualities;
-  const qualityOrder = ['720', '480', '360'];
-  const requestedIndex = qualityOrder.indexOf(quality);
-  const candidates = qualityOrder.slice(requestedIndex < 0 ? 0 : requestedIndex)
-    .filter(candidate => qualities?.[candidate]?.type === 'mp4' &&
-      qualities[candidate]?.requiresProxy === true &&
-      validateMediaUrl(qualities[candidate]?.url));
+  const candidates = selectAuthorizedQualities(qualities, quality, validateMediaUrl);
 
   if (!candidates.length) throw new Error('No authorized MP4 quality is available');
 
   const headers = { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA, Accept: '*/*' };
   const range = req.headers.range;
-  if (range && /^bytes=\\d*-\\d*$/.test(range)) headers.Range = range;
+  if (isValidRangeHeader(range)) headers.Range = range;
 
   let lastFailure = 'upstream_unavailable';
   for (const candidateQuality of candidates) {
@@ -203,7 +199,7 @@ async function fetchQuality(id, season, episode, quality, req, res) {
           const status = upstream.statusCode || 0;
           if (status === 416) {
             upstream.resume();
-            if (upstream.headers['content-range']) {
+            if (isUnsatisfiedContentRange(upstream.headers['content-range'])) {
               res.statusCode = 416;
               res.setHeader('Content-Range', upstream.headers['content-range']);
               res.setHeader('Accept-Ranges', 'bytes');
@@ -223,8 +219,7 @@ async function fetchQuality(id, season, episode, quality, req, res) {
             return finish({ usable: false, failure: `http_${status || 'unknown'}` });
           }
 
-          const contentType = String(upstream.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-          if (contentType && contentType !== 'video/mp4' && contentType !== 'application/octet-stream') {
+          if (!isAllowedMediaContentType(upstream.headers['content-type'])) {
             upstream.resume();
             return finish({ usable: false, failure: 'invalid_content_type' });
           }
@@ -232,9 +227,7 @@ async function fetchQuality(id, season, episode, quality, req, res) {
           let firstChunkSeen = false;
           upstream.once('data', chunk => {
             upstream.pause();
-            const sample = Buffer.from(chunk).subarray(0, 512).toString('utf8').trimStart().toLowerCase();
-            if (!chunk.length || sample.startsWith('<!doctype html') || sample.startsWith('<html') ||
-                sample.startsWith('{') || sample.startsWith('[')) {
+            if (!isPlausibleMediaChunk(chunk)) {
               upstream.destroy();
               return finish({ usable: false, failure: 'invalid_media_body' });
             }
