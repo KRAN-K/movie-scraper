@@ -3,7 +3,7 @@
 const QUALITY_ORDER = ['720', '480', '360'];
 
 function isValidRangeHeader(value) {
-  return typeof value === 'string' && /^bytes=(?:\\d+-\\d*|-\\d+)$/.test(value);
+  return typeof value === 'string' && /^bytes=(?:\d+-\d*|-\d+)$/.test(value);
 }
 
 function isAllowedMediaContentType(value) {
@@ -27,7 +27,7 @@ function selectAuthorizedQualities(qualities, requestedQuality, validateMediaUrl
 }
 
 function isUnsatisfiedContentRange(value) {
-  return typeof value === 'string' && /^bytes \\*\\/\\d+$/.test(value);
+  return typeof value === 'string' && /^bytes \*\/\d+$/.test(value);
 }
 
 module.exports = {
