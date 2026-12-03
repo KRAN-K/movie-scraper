@@ -87,7 +87,7 @@ function proxyLegacyUrl(req, res, rawUrl) {
 
   const headers = { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA, Accept: '*/*' };
   const range = req.headers.range;
-  if (range && /^bytes=\\d*-\\d*$/.test(range)) headers.Range = range;
+  if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
   const upstreamReq = https.get(mediaUrl, { headers }, upstream => {
     if (upstream.statusCode >= 300 && upstream.statusCode < 400) {
       upstream.resume();
