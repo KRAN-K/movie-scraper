@@ -82,22 +82,27 @@ async function getStream(id, season, episode) {
   const qualityKeys = qualities && typeof qualities === 'object'
     ? Object.keys(qualities).slice(0, 12)
     : [];
-  const qualityShape = qualityKeys.map(key => {
-    const value = qualities[key];
-    if (Array.isArray(value)) {
-      const first = value[0];
-      const firstShape = first && typeof first === 'object' && !Array.isArray(first)
-        ? Object.entries(first).slice(0, 12).map(([k, v]) => `${k}:${Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v}`).join(',')
-        : (first === null ? 'null' : typeof first);
-      return `${key}:array(first:${firstShape})`;
+  const describeQuality = value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return typeof value;
+    const fields = Object.entries(value).slice(0, 12)
+      .map(([k, v]) => `${k}:${Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v}`).join(',');
+    let urlInfo = 'url:none';
+    if (typeof value.url === 'string') {
+      try {
+        const parsed = new URL(value.url);
+        const pathname = parsed.pathname.toLowerCase();
+        const extension = /\\.(m3u8|mp4|m4v|webm)$/.exec(pathname)?.[1] || 'none';
+        urlInfo = `url:${parsed.protocol}//${parsed.host};extension:${extension}`;
+      } catch {
+        urlInfo = 'url:invalid';
+      }
     }
-    if (value && typeof value === 'object') {
-      const fields = Object.entries(value).slice(0, 12)
-        .map(([k, v]) => `${k}:${Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v}`).join(',');
-      return `${key}:object(${fields})`;
-    }
-    return `${key}:${value === null ? 'null' : typeof value}`;
-  }).join(';') || 'none';
+    const headerNames = value.headers && typeof value.headers === 'object'
+      ? Object.keys(value.headers).slice(0, 12).join(',')
+      : 'none';
+    return `object(${fields};${urlInfo};requiresProxy:${typeof value.requiresProxy === 'boolean' ? value.requiresProxy : 'unknown'};headers:${headerNames})`;
+  };
+  const qualityShape = qualityKeys.map(key => `${key}:${describeQuality(qualities[key])}`).join(';') || 'none';
   const encryptedEnvelope = data?.encrypted === true || typeof data?.data === 'string';
   throw new Error(
     `Vidlink response has no supported playlist (HTTP ${res.status}; top-level keys: ${keys || 'none'}; data keys: ${nestedKeys}; stream type: ${streamType}; stream keys: ${streamKeys}; stream value types: ${streamValueTypes}; quality shape: ${qualityShape}; encrypted envelope: ${encryptedEnvelope})`
