@@ -52,10 +52,27 @@ async function getStream(id, season, episode) {
     headers: { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA }
   });
   if (!res.ok) throw new Error(`vidlink API returned ${res.status}`);
-  const data = await res.json();
-  const playlist = data?.stream?.playlist;
-  if (!playlist) throw new Error('No playlist in response');
-  return playlist;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`Vidlink returned non-JSON data (HTTP ${res.status}, content-type ${contentType || 'unknown'})`);
+  }
+
+  // Vidlink may change its response envelope. Report only structural metadata
+  // so deployments can be diagnosed without logging stream URLs or payloads.
+  const playlist = data?.stream?.playlist ?? data?.data?.stream?.playlist;
+  if (typeof playlist === 'string' && playlist.startsWith('https://')) return playlist;
+
+  const keys = data && typeof data === 'object' ? Object.keys(data).slice(0, 12).join(',') : typeof data;
+  const nestedKeys = data?.data && typeof data.data === 'object'
+    ? Object.keys(data.data).slice(0, 12).join(',')
+    : 'none';
+  const encryptedEnvelope = data?.encrypted === true || typeof data?.data === 'string';
+  throw new Error(
+    `Vidlink response has no supported playlist (HTTP ${res.status}; top-level keys: ${keys || 'none'}; data keys: ${nestedKeys}; encrypted envelope: ${encryptedEnvelope})`
+  );
 }
 
 // ── HLS upstream fetcher with redirect support ────────────────────────────────
