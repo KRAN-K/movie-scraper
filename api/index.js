@@ -69,9 +69,18 @@ async function getStream(id, season, episode) {
   const nestedKeys = data?.data && typeof data.data === 'object'
     ? Object.keys(data.data).slice(0, 12).join(',')
     : 'none';
+  const streamType = Array.isArray(data?.stream) ? 'array' : typeof data?.stream;
+  const streamKeys = data?.stream && typeof data.stream === 'object'
+    ? Object.keys(data.stream).slice(0, 20).join(',')
+    : 'none';
+  const streamValueTypes = data?.stream && typeof data.stream === 'object'
+    ? Object.entries(data.stream).slice(0, 12).map(([key, value]) =>
+        `${key}:${Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value}`
+      ).join(',')
+    : 'none';
   const encryptedEnvelope = data?.encrypted === true || typeof data?.data === 'string';
   throw new Error(
-    `Vidlink response has no supported playlist (HTTP ${res.status}; top-level keys: ${keys || 'none'}; data keys: ${nestedKeys}; encrypted envelope: ${encryptedEnvelope})`
+    `Vidlink response has no supported playlist (HTTP ${res.status}; top-level keys: ${keys || 'none'}; data keys: ${nestedKeys}; stream type: ${streamType}; stream keys: ${streamKeys}; stream value types: ${streamValueTypes}; encrypted envelope: ${encryptedEnvelope})`
   );
 }
 
