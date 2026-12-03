@@ -167,39 +167,112 @@ async function fetchQuality(id, season, episode, quality, req, res) {
 
   const headers = { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA, Accept: '*/*' };
   const range = req.headers.range;
-  if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
+  if (range && /^bytes=\\d*-\\d*$/.test(range)) headers.Range = range;
 
   let lastFailure = 'upstream_unavailable';
   for (const candidateQuality of candidates) {
     const mediaUrl = validateMediaUrl(qualities[candidateQuality].url);
     try {
       const outcome = await new Promise((resolve, reject) => {
-        const upstreamReq = https.get(mediaUrl, { headers }, upstream => {
+        let upstreamReq;
+        let upstreamResponse;
+        let settled = false;
+        const finish = value => {
+          if (settled) return;
+          settled = true;
+          res.removeListener('close', onClientClose);
+          resolve(value);
+        };
+        const fail = error => {
+          if (settled) return;
+          settled = true;
+          res.removeListener('close', onClientClose);
+          reject(error);
+        };
+        const onClientClose = () => {
+          if (!res.writableEnded) {
+            upstreamResponse?.destroy();
+            upstreamReq?.destroy();
+            fail(new Error('Client disconnected'));
+          }
+        };
+        res.once('close', onClientClose);
+
+        upstreamReq = https.get(mediaUrl, { headers }, upstream => {
+          upstreamResponse = upstream;
           const status = upstream.statusCode || 0;
+          if (status === 416) {
+            upstream.resume();
+            if (upstream.headers['content-range']) {
+              res.statusCode = 416;
+              res.setHeader('Content-Range', upstream.headers['content-range']);
+              res.setHeader('Accept-Ranges', 'bytes');
+              res.end();
+              return finish({ usable: true });
+            }
+            return finish({ usable: false, failure: 'range_not_satisfiable' });
+          }
           if (status >= 300 && status < 400) {
             upstream.resume();
             console.warn('[stream-proxy] media redirect rejected', { quality: candidateQuality, status });
-            return resolve({ usable: false, failure: 'redirect_rejected' });
+            return finish({ usable: false, failure: 'redirect_rejected' });
           }
           if (status !== 200 && status !== 206) {
             upstream.resume();
             console.warn('[stream-proxy] media upstream status rejected', { quality: candidateQuality, status });
-            return resolve({ usable: false, failure: `http_${status || 'unknown'}` });
+            return finish({ usable: false, failure: `http_${status || 'unknown'}` });
           }
 
-          res.statusCode = status;
-          res.setHeader('Content-Type', 'video/mp4');
-          for (const name of ['content-length', 'content-range', 'accept-ranges']) {
-            if (upstream.headers[name]) res.setHeader(name, upstream.headers[name]);
+          const contentType = String(upstream.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+          if (contentType && contentType !== 'video/mp4' && contentType !== 'application/octet-stream') {
+            upstream.resume();
+            return finish({ usable: false, failure: 'invalid_content_type' });
           }
-          res.setHeader('Cache-Control', 'private, no-store');
-          upstream.on('error', reject);
-          res.on('error', reject);
-          res.once('finish', () => resolve({ usable: true }));
-          upstream.pipe(res);
+
+          let firstChunkSeen = false;
+          upstream.once('data', chunk => {
+            upstream.pause();
+            const sample = Buffer.from(chunk).subarray(0, 512).toString('utf8').trimStart().toLowerCase();
+            if (!chunk.length || sample.startsWith('<!doctype html') || sample.startsWith('<html') ||
+                sample.startsWith('{') || sample.startsWith('[')) {
+              upstream.destroy();
+              return finish({ usable: false, failure: 'invalid_media_body' });
+            }
+            firstChunkSeen = true;
+            res.statusCode = status;
+            res.setHeader('Content-Type', 'video/mp4');
+            for (const name of ['content-length', 'content-range', 'accept-ranges']) {
+              if (upstream.headers[name]) res.setHeader(name, upstream.headers[name]);
+            }
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.write(chunk);
+            upstream.pipe(res);
+            res.once('finish', () => finish({ usable: true }));
+            upstream.once('error', error => {
+              if (!res.headersSent) fail(error);
+              else {
+                res.destroy(error);
+                fail(error);
+              }
+            });
+            upstream.resume();
+          });
+          upstream.once('end', () => {
+            if (!firstChunkSeen) finish({ usable: false, failure: 'empty_media_body' });
+          });
+          upstream.once('error', error => {
+            if (!res.headersSent) fail(error);
+            else {
+              res.destroy(error);
+              fail(error);
+            }
+          });
         });
         upstreamReq.setTimeout(15000, () => upstreamReq.destroy(new Error('Media request timed out')));
-        upstreamReq.on('error', reject);
+        upstreamReq.on('error', error => {
+          if (res.headersSent) res.destroy(error);
+          fail(error);
+        });
       });
       if (outcome.usable) return;
       lastFailure = outcome.failure;
