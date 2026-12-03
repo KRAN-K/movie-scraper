@@ -91,8 +91,17 @@ async function getStream(id, season, episode) {
       try {
         const parsed = new URL(value.url);
         const pathname = parsed.pathname.toLowerCase();
-        const extension = /\\.(m3u8|mp4|m4v|webm)$/.exec(pathname)?.[1] || 'none';
-        urlInfo = `url:${parsed.protocol}//${parsed.host};extension:${extension}`;
+        const extension = /\.(m3u8|mp4|m4v|webm)$/.exec(pathname)?.[1] || 'none';
+        const pathSegments = pathname.split('/').filter(Boolean);
+        const pathPattern = pathSegments.length
+          ? '/' + pathSegments.map((segment, index) => {
+              if (/^(m3u8|mp4|m4v|webm)$/.test(segment)) return `{media}.${segment}`;
+              if (/^(api|v[0-9]+|hls|dash|stream|video|manifest)$/i.test(segment)) return segment;
+              return `{segment${index + 1}}`;
+            }).join('/')
+          : '/';
+        const queryNames = [...parsed.searchParams.keys()].slice(0, 12).join(',') || 'none';
+        urlInfo = `url:${parsed.protocol}//${parsed.host};pathPattern:${pathPattern};pathSegments:${pathSegments.length};queryNames:${queryNames};queryPresent:${parsed.search.length > 0};extension:${extension}`;
       } catch {
         urlInfo = 'url:invalid';
       }
