@@ -225,6 +225,15 @@ async function fetchQuality(id, season, episode, quality, req, res) {
           }
 
           let firstChunkSeen = false;
+          let upstreamEnded = false;
+          let responseFinished = false;
+          let receivedBytes = 0;
+          const declaredLength = Number(upstream.headers['content-length']);
+          const onUpstreamError = error => {
+            if (res.headersSent) res.destroy(error);
+            fail(error);
+          };
+          upstream.on('data', chunk => { receivedBytes += chunk.length; });
           upstream.once('data', chunk => {
             upstream.pause();
             if (!isPlausibleMediaChunk(chunk)) {
@@ -239,27 +248,39 @@ async function fetchQuality(id, season, episode, quality, req, res) {
             }
             res.setHeader('Cache-Control', 'private, no-store');
             res.write(chunk);
-            upstream.pipe(res);
-            res.once('finish', () => finish({ usable: true }));
-            upstream.once('error', error => {
-              if (!res.headersSent) fail(error);
-              else {
-                res.destroy(error);
-                fail(error);
-              }
+            res.once('finish', () => {
+              responseFinished = true;
+              if (upstreamEnded) finish({ usable: true });
             });
+            upstream.once('error', onUpstreamError);
+            upstream.pipe(res);
             upstream.resume();
           });
           upstream.once('end', () => {
-            if (!firstChunkSeen) finish({ usable: false, failure: 'empty_media_body' });
+            if (!firstChunkSeen) {
+              return finish({ usable: false, failure: 'empty_media_body' });
+            }
+            if (Number.isFinite(declaredLength) && declaredLength >= 0 && receivedBytes !== declaredLength) {
+              const error = new Error('Upstream content length mismatch');
+              if (res.headersSent) res.destroy(error);
+              return fail(error);
+            }
+            upstreamEnded = true;
+            if (responseFinished) finish({ usable: true });
           });
-          upstream.once('error', error => {
-            if (!res.headersSent) fail(error);
-            else {
-              res.destroy(error);
+          upstream.once('aborted', () => {
+            const error = new Error('Upstream response aborted');
+            if (res.headersSent) res.destroy(error);
+            fail(error);
+          });
+          upstream.once('close', () => {
+            if (!upstream.complete && !settled) {
+              const error = new Error('Upstream response closed before completion');
+              if (res.headersSent) res.destroy(error);
               fail(error);
             }
           });
+          upstream.once('error', onUpstreamError);
         });
         upstreamReq.setTimeout(15000, () => upstreamReq.destroy(new Error('Media request timed out')));
         upstreamReq.on('error', error => {
