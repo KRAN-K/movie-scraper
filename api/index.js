@@ -73,6 +73,50 @@ async function getStream(id, season, episode) {
   throw new Error('No authorized MP4 quality was available from the configured media host');
 }
 
+function proxyLegacyUrl(req, res, rawUrl) {
+  const mediaUrl = validateMediaUrl(rawUrl);
+  if (!mediaUrl) {
+    res.statusCode = 403;
+    return res.end('URL is not on the approved media host list');
+  }
+  if (req.method !== 'GET') {
+    res.statusCode = 405;
+    res.setHeader('Allow', 'GET');
+    return res.end('Method not allowed');
+  }
+
+  const headers = { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA, Accept: '*/*' };
+  const range = req.headers.range;
+  if (range && /^bytes=\\d*-\\d*$/.test(range)) headers.Range = range;
+  const upstreamReq = https.get(mediaUrl, { headers }, upstream => {
+    if (upstream.statusCode >= 300 && upstream.statusCode < 400) {
+      upstream.resume();
+      res.statusCode = 502;
+      return res.end('Media redirect rejected');
+    }
+    res.statusCode = [200, 206, 416].includes(upstream.statusCode) ? upstream.statusCode : 502;
+    res.setHeader('Content-Type', 'video/mp4');
+    for (const name of ['content-length', 'content-range', 'accept-ranges']) {
+      if (upstream.headers[name]) res.setHeader(name, upstream.headers[name]);
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    upstream.on('error', () => {
+      if (!res.headersSent) res.statusCode = 502;
+      res.destroy();
+    });
+    upstream.pipe(res);
+  });
+  upstreamReq.setTimeout(15000, () => upstreamReq.destroy(new Error('Media request timed out')));
+  upstreamReq.on('error', () => {
+    if (!res.headersSent) {
+      res.statusCode = 502;
+      res.end('Media source unavailable');
+    } else {
+      res.destroy();
+    }
+  });
+}
+
 function proxyMedia(req, res, params) {
   const id = params.get('id') || '';
   const season = params.get('s') || '';
@@ -153,6 +197,11 @@ module.exports = async function handler(req, res) {
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
     return res.end();
+  }
+
+  // Backwards-compatible ?url= entry point, restricted to the approved HTTPS MP4 host.
+  if (parsed.searchParams.has('url')) {
+    return proxyLegacyUrl(req, res, parsed.searchParams.get('url'));
   }
 
   if (parsed.pathname === '/api/stream') {
