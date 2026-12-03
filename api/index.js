@@ -3,196 +3,201 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
-const http = require('http');
 
 const REFERER = 'https://vidlink.pro/';
-const ORIGIN  = 'https://vidlink.pro';
-const UA      = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124';
+const ORIGIN = 'https://vidlink.pro';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124';
+const MEDIA_HOSTS = new Set(['bcdn.hakunaymatata.com']);
+const QUALITIES = new Set(['360', '480', '720']);
 
-// ── WASM singleton (survives warm invocations) ────────────────────────────────
-let wasmReady = false;
 let bootPromise = null;
-
 function bootWasm() {
   if (bootPromise) return bootPromise;
   bootPromise = (async () => {
     globalThis.window = globalThis;
     globalThis.self = globalThis;
     globalThis.document = { createElement: () => ({}), body: { appendChild: () => {} } };
-
     const sodium = require('libsodium-wrappers');
     await sodium.ready;
     globalThis.sodium = sodium;
-
     eval(fs.readFileSync(path.join(__dirname, 'script.js'), 'utf8'));
-
     const go = new Dm();
     const wasmBuf = fs.readFileSync(path.join(__dirname, 'fu.wasm'));
     const { instance } = await WebAssembly.instantiate(wasmBuf, go.importObject);
     go.run(instance);
-
-    await new Promise(r => setTimeout(r, 500));
-    if (typeof globalThis.getAdv !== 'function') throw new Error('getAdv not found after WASM boot');
-    wasmReady = true;
+    await new Promise(resolve => setTimeout(resolve, 500));
+    if (typeof globalThis.getAdv !== 'function') throw new Error('Stream resolver initialization failed');
   })();
   return bootPromise;
 }
 
-// ── Stream URL resolver ───────────────────────────────────────────────────────
+function validateMediaUrl(raw) {
+  let url;
+  try { url = new URL(String(raw || '')); } catch { return null; }
+  if (url.protocol !== 'https:' || url.username || url.password ||
+      !MEDIA_HOSTS.has(url.hostname.toLowerCase()) ||
+      !/\.mp4$/i.test(url.pathname)) return null;
+  return url;
+}
+
 async function getStream(id, season, episode) {
   await bootWasm();
   const token = globalThis.getAdv(String(id));
-  if (!token) throw new Error('getAdv returned null');
-
+  if (!token) throw new Error('Stream lookup failed');
   const apiUrl = season
     ? `https://vidlink.pro/api/b/tv/${token}/${season}/${episode || 1}?multiLang=0`
     : `https://vidlink.pro/api/b/movie/${token}?multiLang=0`;
-
-  const res = await fetch(apiUrl, {
-    headers: { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA }
+  const response = await fetch(apiUrl, {
+    headers: { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA },
+    redirect: 'error',
+    signal: AbortSignal.timeout(12000)
   });
-  if (!res.ok) throw new Error(`vidlink API returned ${res.status}`);
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  let data;
-  try {
-    data = await res.json();
-  } catch {
-    throw new Error(`Vidlink returned non-JSON data (HTTP ${res.status}, content-type ${contentType || 'unknown'})`);
+  if (!response.ok) throw new Error(`Stream provider returned HTTP ${response.status}`);
+  const data = await response.json();
+  const playlist = data?.stream?.playlist ?? data?.data?.stream?.playlist;
+  if (typeof playlist === 'string') {
+    let parsed;
+    try { parsed = new URL(playlist); } catch { parsed = null; }
+    if (parsed?.protocol === 'https:' && !parsed.username && !parsed.password) {
+      return { url: parsed.toString(), mimeType: 'application/vnd.apple.mpegurl', proxied: false };
+    }
+  }
+  const qualities = data?.stream?.qualities;
+  if (!qualities || typeof qualities !== 'object') throw new Error('No supported media stream was returned');
+  for (const quality of ['720', '480', '360']) {
+    const candidate = qualities[quality];
+    if (!candidate || candidate.type !== 'mp4' || candidate.requiresProxy !== true) continue;
+    const mediaUrl = validateMediaUrl(candidate.url);
+    if (mediaUrl) return { url: mediaUrl.toString(), mimeType: 'video/mp4', proxied: true, quality };
+  }
+  throw new Error('No authorized MP4 quality was available from the configured media host');
+}
+
+function proxyMedia(req, res, params) {
+  const id = params.get('id') || '';
+  const season = params.get('s') || '';
+  const episode = params.get('e') || '';
+  const quality = params.get('q') || '720';
+  if (!/^\d{1,12}$/.test(id) || !QUALITIES.has(quality) ||
+      (!!season !== !!episode) ||
+      (season && (!/^\d{1,4}$/.test(season) || !/^\d{1,4}$/.test(episode)))) {
+    res.statusCode = 400;
+    return res.end('Invalid stream request');
   }
 
-  // Vidlink may change its response envelope. Report only structural metadata
-  // so deployments can be diagnosed without logging stream URLs or payloads.
-  const playlist = data?.stream?.playlist ?? data?.data?.stream?.playlist;
-  if (typeof playlist === 'string' && playlist.startsWith('https://')) return playlist;
-
-  const keys = data && typeof data === 'object' ? Object.keys(data).slice(0, 12).join(',') : typeof data;
-  const nestedKeys = data?.data && typeof data.data === 'object'
-    ? Object.keys(data.data).slice(0, 12).join(',')
-    : 'none';
-  const streamType = Array.isArray(data?.stream) ? 'array' : typeof data?.stream;
-  const streamKeys = data?.stream && typeof data.stream === 'object'
-    ? Object.keys(data.stream).slice(0, 20).join(',')
-    : 'none';
-  const streamValueTypes = data?.stream && typeof data.stream === 'object'
-    ? Object.entries(data.stream).slice(0, 12).map(([key, value]) =>
-        `${key}:${Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value}`
-      ).join(',')
-    : 'none';
-  const qualities = data?.stream?.qualities;
-  const qualityKeys = qualities && typeof qualities === 'object'
-    ? Object.keys(qualities).slice(0, 12)
-    : [];
-  const describeQuality = value => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return typeof value;
-    const fields = Object.entries(value).slice(0, 12)
-      .map(([k, v]) => `${k}:${Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v}`).join(',');
-    let urlInfo = 'url:none';
-    if (typeof value.url === 'string') {
-      try {
-        const parsed = new URL(value.url);
-        const pathname = parsed.pathname.toLowerCase();
-        const extension = /\.(m3u8|mp4|m4v|webm)$/.exec(pathname)?.[1] || 'none';
-        const pathSegments = pathname.split('/').filter(Boolean);
-        const pathPattern = pathSegments.length
-          ? '/' + pathSegments.map((segment, index) => {
-              if (/^(m3u8|mp4|m4v|webm)$/.test(segment)) return `{media}.${segment}`;
-              if (/^(api|v[0-9]+|hls|dash|stream|video|manifest)$/i.test(segment)) return segment;
-              return `{segment${index + 1}}`;
-            }).join('/')
-          : '/';
-        const queryNames = [...parsed.searchParams.keys()].slice(0, 12).join(',') || 'none';
-        urlInfo = `url:${parsed.protocol}//${parsed.host};pathPattern:${pathPattern};pathSegments:${pathSegments.length};queryNames:${queryNames};queryPresent:${parsed.search.length > 0};extension:${extension}`;
-      } catch {
-        urlInfo = 'url:invalid';
-      }
+  getStream(id, season, episode).then(stream => {
+    if (!stream.proxied || !stream.url || !QUALITIES.has(quality)) {
+      res.statusCode = 502;
+      return res.end('Requested proxied stream is unavailable');
     }
-    const headerNames = value.headers && typeof value.headers === 'object'
-      ? Object.keys(value.headers).slice(0, 12).join(',')
-      : 'none';
-    return `object(${fields};${urlInfo};requiresProxy:${typeof value.requiresProxy === 'boolean' ? value.requiresProxy : 'unknown'};headers:${headerNames})`;
-  };
-  const qualityShape = qualityKeys.map(key => `${key}:${describeQuality(qualities[key])}`).join(';') || 'none';
-  const encryptedEnvelope = data?.encrypted === true || typeof data?.data === 'string';
-  throw new Error(
-    `Vidlink response has no supported playlist (HTTP ${res.status}; top-level keys: ${keys || 'none'}; data keys: ${nestedKeys}; stream type: ${streamType}; stream keys: ${streamKeys}; stream value types: ${streamValueTypes}; quality shape: ${qualityShape}; encrypted envelope: ${encryptedEnvelope})`
-  );
-}
-
-// ── HLS upstream fetcher with redirect support ────────────────────────────────
-function fetchUpstream(url, redirects = 0) {
-  return new Promise((resolve, reject) => {
-    if (redirects > 5) return reject(new Error('too many redirects'));
-    (url.startsWith('https') ? https : http).get(url, {
-      headers: { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA, Accept: '*/*' }
-    }, res => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        const loc = res.headers.location;
-        return resolve(fetchUpstream(loc.startsWith('http') ? loc : new URL(loc, url).href, redirects + 1));
-      }
-      resolve(res);
-    }).on('error', reject);
+    // Re-resolve the requested quality rather than accepting any caller URL.
+    return fetchQuality(id, season, episode, quality, req, res);
+  }).catch(() => {
+    if (!res.headersSent) {
+      res.statusCode = 502;
+      res.end('Media source unavailable');
+    }
   });
 }
 
-function rewriteM3u8(body, url) {
-  const base = url.split('?')[0];
-  const baseDir = base.substring(0, base.lastIndexOf('/') + 1);
-  const origin = new URL(url).origin;
-  return body.split('\n').map(line => {
-    const t = line.trim();
-    if (!t || t.startsWith('#')) return line;
-    const abs = t.startsWith('http') ? t : t.startsWith('/') ? origin + t : baseDir + t;
-    return '/api?url=' + encodeURIComponent(abs);
-  }).join('\n');
+async function fetchQuality(id, season, episode, quality, req, res) {
+  await bootWasm();
+  const token = globalThis.getAdv(String(id));
+  if (!token) throw new Error('Stream lookup failed');
+  const apiUrl = season
+    ? `https://vidlink.pro/api/b/tv/${token}/${season}/${episode}?multiLang=0`
+    : `https://vidlink.pro/api/b/movie/${token}?multiLang=0`;
+  const response = await fetch(apiUrl, {
+    headers: { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA },
+    redirect: 'error',
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!response.ok) throw new Error('Stream lookup failed');
+  const data = await response.json();
+  const mediaUrl = validateMediaUrl(data?.stream?.qualities?.[quality]?.url);
+  if (!mediaUrl || data?.stream?.qualities?.[quality]?.requiresProxy !== true) {
+    throw new Error('Quality is not available');
+  }
+
+  const headers = { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA, Accept: '*/*' };
+  const range = req.headers.range;
+  if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
+  await new Promise((resolve, reject) => {
+    const upstreamReq = https.get(mediaUrl, { headers }, upstream => {
+      if (upstream.statusCode >= 300 && upstream.statusCode < 400) {
+        upstream.resume();
+        res.statusCode = 502;
+        res.end('Media redirect rejected');
+        return resolve();
+      }
+      res.statusCode = [200, 206, 416].includes(upstream.statusCode) ? upstream.statusCode : 502;
+      res.setHeader('Content-Type', 'video/mp4');
+      for (const name of ['content-length', 'content-range', 'accept-ranges']) {
+        if (upstream.headers[name]) res.setHeader(name, upstream.headers[name]);
+      }
+      res.setHeader('Cache-Control', 'private, no-store');
+      upstream.on('error', reject);
+      upstream.on('end', resolve);
+      upstream.pipe(res);
+    });
+    upstreamReq.setTimeout(15000, () => upstreamReq.destroy(new Error('Media request timed out')));
+    upstreamReq.on('error', reject);
+  });
 }
 
-// ── Vercel serverless handler ─────────────────────────────────────────────────
 module.exports = async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-
-  const { searchParams } = new URL(req.url, 'http://localhost');
-  const q = Object.fromEntries(searchParams);
-
-  // Proxy mode: /api?url=...
-  if (q.url) {
-    const url = decodeURIComponent(q.url);
-    try {
-      const upstream = await fetchUpstream(url);
-      const ct = (upstream.headers['content-type'] || '').toLowerCase();
-      const isM3u8 = ct.includes('mpegurl') || ct.includes('m3u8') || /\.m3u8?(\?|$)/i.test(url.split('?')[0]);
-
-      if (isM3u8) {
-        const chunks = [];
-        for await (const chunk of upstream) chunks.push(chunk);
-        const body = Buffer.concat(chunks).toString('utf8');
-        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-        return res.end(rewriteM3u8(body, url));
-      } else {
-        res.setHeader('Content-Type', ct || 'application/octet-stream');
-        if (upstream.headers['content-length']) res.setHeader('Content-Length', upstream.headers['content-length']);
-        res.statusCode = upstream.statusCode;
-        upstream.pipe(res);
-      }
-    } catch (err) {
-      res.statusCode = 502;
-      res.end(err.message);
-    }
-    return;
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+  res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range');
+  const parsed = new URL(req.url, 'https://movie-scraper-cyan.vercel.app');
+  if (req.method === 'OPTIONS') {
+    res.statusCode = 204;
+    return res.end();
   }
 
-  // Stream lookup: /api?id=550  or  /api?id=456&s=1&e=2
-  if (!q.id) {
+  if (parsed.pathname === '/api/stream') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.statusCode = 405;
+      return res.end('Method not allowed');
+    }
+    if (req.method === 'HEAD') {
+      res.statusCode = 405;
+      return res.end('HEAD not supported');
+    }
+    return proxyMedia(req, res, parsed.searchParams);
+  }
+
+  const id = parsed.searchParams.get('id');
+  const season = parsed.searchParams.get('s');
+  const episode = parsed.searchParams.get('e');
+  if (!id) {
     res.statusCode = 400;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({ error: 'missing id' }));
   }
+  if (!/^\d{1,12}$/.test(id) || (!!season !== !!episode) ||
+      (season && (!/^\d{1,4}$/.test(season) || !/^\d{1,4}$/.test(episode)))) {
+    res.statusCode = 400;
+    return res.end(JSON.stringify({ error: 'invalid media identifier' }));
+  }
 
   res.setHeader('Content-Type', 'application/json');
   try {
-    const url = await getStream(q.id, q.s, q.e);
-    res.end(JSON.stringify({ url }));
-  } catch (err) {
-    res.statusCode = 500;
-    res.end(JSON.stringify({ error: err.message }));
+    const stream = await getStream(id, season, episode);
+    const url = stream.proxied
+      ? new URL('/api/stream', 'https://movie-scraper-cyan.vercel.app')
+      : new URL(stream.url);
+    if (stream.proxied) {
+      url.searchParams.set('id', id);
+      url.searchParams.set('q', stream.quality);
+      if (season) {
+        url.searchParams.set('s', season);
+        url.searchParams.set('e', episode);
+      }
+    }
+    return res.end(JSON.stringify({ url: url.toString(), mimeType: stream.mimeType }));
+  } catch (error) {
+    res.statusCode = 502;
+    return res.end(JSON.stringify({ error: error.message }));
   }
 };
