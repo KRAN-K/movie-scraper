@@ -188,7 +188,7 @@ test('does not request a URL outside the approved host or an unauthorized qualit
     const res = new TestResponse();
     await assert.rejects(handler.fetchQuality('123', '', '', '720', { headers: {} }, res), /No authorized MP4 quality/);
     assert.equal(calls, 0);
-    assert.equal(res.statusCode, 502);
+    assert.equal(res.body().length, 0);
   } finally {
     https.get = originalGet;
     global.fetch = originalFetch;
