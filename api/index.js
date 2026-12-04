@@ -13,6 +13,8 @@ const { isValidRangeHeader, isAllowedMediaContentType, isPlausibleMediaChunk, se
 
 let bootPromise = null;
 function bootWasm() {
+  // Test harnesses may inject the resolver without loading the bundled WASM runtime.
+  if (typeof globalThis.getAdv === 'function') return Promise.resolve();
   if (bootPromise) return bootPromise;
   bootPromise = (async () => {
     globalThis.window = globalThis;
@@ -305,7 +307,7 @@ async function fetchQuality(id, season, episode, quality, req, res) {
   }
 }
 
-module.exports = async function handler(req, res) {
+async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
   res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range');
@@ -366,3 +368,7 @@ module.exports = async function handler(req, res) {
     return res.end(JSON.stringify({ error: error.message }));
   }
 };
+
+module.exports = handler;
+module.exports.fetchQuality = fetchQuality;
+module.exports.validateMediaUrl = validateMediaUrl;
