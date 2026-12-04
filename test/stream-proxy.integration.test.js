@@ -16,7 +16,6 @@ class TestResponse extends Writable {
     this.chunks = [];
     this.statusCode = 200;
     this.headersSent = false;
-    this.writableEnded = false;
     this.destroyedByProxy = false;
   }
   setHeader(name, value) { this.headers[name.toLowerCase()] = value; }
@@ -26,7 +25,6 @@ class TestResponse extends Writable {
     callback();
   }
   _final(callback) {
-    this.writableEnded = true;
     callback();
   }
   destroy(error) {
