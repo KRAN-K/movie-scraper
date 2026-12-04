@@ -131,11 +131,11 @@ test('falls back to the next authorized quality before response commitment', asy
 });
 
 test('does not retry a truncated upstream body after bytes have been committed', async () => {
-  const { res, requested } = await runCase({
+  const { res, requested, error } = await runCase({
     responses: [mediaResponse(200, GOOD, { 'content-length': String(GOOD.length + 100) })]
   });
+  assert.match(error.message, /content length mismatch/i);
   assert.equal(res.destroyedByProxy, true);
-  assert.match(res.body().toString('hex'), /^[0-9a-f]*$/);
   assert.deepEqual(requested, ['/720.mp4']);
 });
 
