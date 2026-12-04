@@ -13,6 +13,7 @@ class TestResponse extends Writable {
   constructor() {
     super();
     this.headers = {};
+    this.on('error', () => {});
     this.chunks = [];
     this.statusCode = 200;
     this.headersSent = false;
@@ -231,4 +232,15 @@ test('does not retry after a client-side response close', async () => {
     if (originalResolver === undefined) delete global.getAdv;
     else global.getAdv = originalResolver;
   }
+});
+
+test('retries an authorized lower quality after an upstream timeout', async () => {
+  const timeout = new Error('Media request timed out');
+  timeout.code = 'ETIMEDOUT';
+  const body = Buffer.concat([GOOD, Buffer.from('recovered')]);
+  const { res, requested } = await runCase({
+    responses: [timeout, mediaResponse(200, body, { 'content-length': String(body.length) })]
+  });
+  assert.deepEqual(requested, ['/720.mp4', '/480.mp4']);
+  assert.deepEqual(res.body(), body);
 });
