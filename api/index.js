@@ -9,9 +9,12 @@ const ORIGIN = 'https://vidlink.pro';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124';
 const MEDIA_HOSTS = new Set(['bcdn.hakunaymatata.com']);
 const QUALITIES = new Set(['360', '480', '720']);
+const { isValidRangeHeader, isAllowedMediaContentType, isPlausibleMediaChunk, selectAuthorizedQualities, isUnsatisfiedContentRange } = require('./media-validation');
 
 let bootPromise = null;
 function bootWasm() {
+  // Test harnesses may inject the resolver without loading the bundled WASM runtime.
+  if (typeof globalThis.getAdv === 'function') return Promise.resolve();
   if (bootPromise) return bootPromise;
   bootPromise = (async () => {
     globalThis.window = globalThis;
@@ -87,7 +90,7 @@ function proxyLegacyUrl(req, res, rawUrl) {
 
   const headers = { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA, Accept: '*/*' };
   const range = req.headers.range;
-  if (range && /^bytes=\\d*-\\d*$/.test(range)) headers.Range = range;
+  if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
   const upstreamReq = https.get(mediaUrl, { headers }, upstream => {
     if (upstream.statusCode >= 300 && upstream.statusCode < 400) {
       upstream.resume();
@@ -129,14 +132,8 @@ function proxyMedia(req, res, params) {
     return res.end('Invalid stream request');
   }
 
-  getStream(id, season, episode).then(stream => {
-    if (!stream.proxied || !stream.url || !QUALITIES.has(quality)) {
-      res.statusCode = 502;
-      return res.end('Requested proxied stream is unavailable');
-    }
-    // Re-resolve the requested quality rather than accepting any caller URL.
-    return fetchQuality(id, season, episode, quality, req, res);
-  }).catch(() => {
+  // Resolve provider qualities once. The caller supplies identifiers only; no media URL is trusted.
+  fetchQuality(id, season, episode, quality, req, res).catch(() => {
     if (!res.headersSent) {
       res.statusCode = 502;
       res.end('Media source unavailable');
@@ -156,40 +153,161 @@ async function fetchQuality(id, season, episode, quality, req, res) {
     redirect: 'error',
     signal: AbortSignal.timeout(12000)
   });
-  if (!response.ok) throw new Error('Stream lookup failed');
-  const data = await response.json();
-  const mediaUrl = validateMediaUrl(data?.stream?.qualities?.[quality]?.url);
-  if (!mediaUrl || data?.stream?.qualities?.[quality]?.requiresProxy !== true) {
-    throw new Error('Quality is not available');
+  if (!response.ok) {
+    console.warn('[stream-proxy] provider lookup failed', { status: response.status });
+    throw new Error('Stream lookup failed');
   }
+  const data = await response.json();
+  const qualities = data?.stream?.qualities;
+  const candidates = selectAuthorizedQualities(qualities, quality, validateMediaUrl);
+
+  if (!candidates.length) throw new Error('No authorized MP4 quality is available');
 
   const headers = { Referer: REFERER, Origin: ORIGIN, 'User-Agent': UA, Accept: '*/*' };
   const range = req.headers.range;
-  if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
-  await new Promise((resolve, reject) => {
-    const upstreamReq = https.get(mediaUrl, { headers }, upstream => {
-      if (upstream.statusCode >= 300 && upstream.statusCode < 400) {
-        upstream.resume();
-        res.statusCode = 502;
-        res.end('Media redirect rejected');
-        return resolve();
-      }
-      res.statusCode = [200, 206, 416].includes(upstream.statusCode) ? upstream.statusCode : 502;
-      res.setHeader('Content-Type', 'video/mp4');
-      for (const name of ['content-length', 'content-range', 'accept-ranges']) {
-        if (upstream.headers[name]) res.setHeader(name, upstream.headers[name]);
-      }
-      res.setHeader('Cache-Control', 'private, no-store');
-      upstream.on('error', reject);
-      upstream.on('end', resolve);
-      upstream.pipe(res);
-    });
-    upstreamReq.setTimeout(15000, () => upstreamReq.destroy(new Error('Media request timed out')));
-    upstreamReq.on('error', reject);
-  });
+  if (isValidRangeHeader(range)) headers.Range = range;
+
+  let lastFailure = 'upstream_unavailable';
+  for (const candidateQuality of candidates) {
+    const mediaUrl = validateMediaUrl(qualities[candidateQuality].url);
+    try {
+      const outcome = await new Promise((resolve, reject) => {
+        let upstreamReq;
+        let upstreamResponse;
+        let settled = false;
+        const finish = value => {
+          if (settled) return;
+          settled = true;
+          res.removeListener('close', onClientClose);
+          resolve(value);
+        };
+        const fail = error => {
+          if (settled) return;
+          settled = true;
+          res.removeListener('close', onClientClose);
+          reject(error);
+        };
+        const onClientClose = () => {
+          if (!res.writableEnded) {
+            upstreamResponse?.destroy();
+            upstreamReq?.destroy();
+            fail(new Error('Client disconnected'));
+          }
+        };
+        res.once('close', onClientClose);
+
+        upstreamReq = https.get(mediaUrl, { headers }, upstream => {
+          upstreamResponse = upstream;
+          const status = upstream.statusCode || 0;
+          if (status === 416) {
+            upstream.resume();
+            if (isUnsatisfiedContentRange(upstream.headers['content-range'])) {
+              res.statusCode = 416;
+              res.setHeader('Content-Range', upstream.headers['content-range']);
+              res.setHeader('Accept-Ranges', 'bytes');
+              res.end();
+              return finish({ usable: true });
+            }
+            return finish({ usable: false, failure: 'range_not_satisfiable' });
+          }
+          if (status >= 300 && status < 400) {
+            upstream.resume();
+            console.warn('[stream-proxy] media redirect rejected', { quality: candidateQuality, status });
+            return finish({ usable: false, failure: 'redirect_rejected' });
+          }
+          if (status !== 200 && status !== 206) {
+            upstream.resume();
+            console.warn('[stream-proxy] media upstream status rejected', { quality: candidateQuality, status });
+            return finish({ usable: false, failure: `http_${status || 'unknown'}` });
+          }
+
+          if (!isAllowedMediaContentType(upstream.headers['content-type'])) {
+            upstream.resume();
+            return finish({ usable: false, failure: 'invalid_content_type' });
+          }
+
+          let firstChunkSeen = false;
+          let upstreamEnded = false;
+          let responseFinished = false;
+          let receivedBytes = 0;
+          const declaredLength = Number(upstream.headers['content-length']);
+          const onUpstreamError = error => {
+            if (res.headersSent) res.destroy(error);
+            fail(error);
+          };
+          upstream.on('data', chunk => { receivedBytes += chunk.length; });
+          upstream.once('data', chunk => {
+            upstream.pause();
+            if (!isPlausibleMediaChunk(chunk)) {
+              upstream.destroy();
+              return finish({ usable: false, failure: 'invalid_media_body' });
+            }
+            firstChunkSeen = true;
+            res.statusCode = status;
+            res.setHeader('Content-Type', 'video/mp4');
+            for (const name of ['content-length', 'content-range', 'accept-ranges']) {
+              if (upstream.headers[name]) res.setHeader(name, upstream.headers[name]);
+            }
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.write(chunk);
+            res.once('finish', () => {
+              responseFinished = true;
+              if (upstreamEnded) finish({ usable: true });
+            });
+            upstream.once('error', onUpstreamError);
+            upstream.pipe(res);
+            upstream.resume();
+          });
+          upstream.once('end', () => {
+            if (!firstChunkSeen) {
+              return finish({ usable: false, failure: 'empty_media_body' });
+            }
+            if (Number.isFinite(declaredLength) && declaredLength >= 0 && receivedBytes !== declaredLength) {
+              const error = new Error('Upstream content length mismatch');
+              if (res.headersSent) res.destroy(error);
+              return fail(error);
+            }
+            upstreamEnded = true;
+            if (responseFinished) finish({ usable: true });
+          });
+          upstream.once('aborted', () => {
+            const error = new Error('Upstream response aborted');
+            if (res.headersSent) res.destroy(error);
+            fail(error);
+          });
+          upstream.once('close', () => {
+            if (!upstream.complete && !settled) {
+              const error = new Error('Upstream response closed before completion');
+              if (res.headersSent) res.destroy(error);
+              fail(error);
+            }
+          });
+          upstream.once('error', onUpstreamError);
+        });
+        upstreamReq.setTimeout(15000, () => upstreamReq.destroy(new Error('Media request timed out')));
+        upstreamReq.on('error', error => {
+          if (res.headersSent) res.destroy(error);
+          fail(error);
+        });
+      });
+      if (outcome.usable) return;
+      lastFailure = outcome.failure;
+    } catch (error) {
+      lastFailure = error?.code === 'ETIMEDOUT' || /timed out/i.test(error?.message || '')
+        ? 'timeout' : 'network_error';
+      console.warn('[stream-proxy] media request failed', { quality: candidateQuality, failure: lastFailure });
+      if (res.headersSent || res.destroyed) throw error;
+    }
+  }
+
+  console.warn('[stream-proxy] all authorized qualities failed', { attempted: candidates.length, failure: lastFailure });
+  if (!res.headersSent) {
+    res.statusCode = 502;
+    res.end('Media source unavailable');
+  }
 }
 
-module.exports = async function handler(req, res) {
+async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
   res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range');
@@ -250,3 +368,7 @@ module.exports = async function handler(req, res) {
     return res.end(JSON.stringify({ error: error.message }));
   }
 };
+
+module.exports = handler;
+module.exports.fetchQuality = fetchQuality;
+module.exports.validateMediaUrl = validateMediaUrl;
