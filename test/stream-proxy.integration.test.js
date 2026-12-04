@@ -90,6 +90,8 @@ async function runCase({ responses, range, onRequest }) {
   try {
     await handler.fetchQuality('123', '', '', '720', req, res);
     return { res, requested };
+  } catch (error) {
+    return { res, requested, error };
   } finally {
     https.get = originalGet;
     global.fetch = originalFetch;
@@ -133,6 +135,7 @@ test('does not retry a truncated upstream body after bytes have been committed',
     responses: [mediaResponse(200, GOOD, { 'content-length': String(GOOD.length + 100) })]
   });
   assert.equal(res.destroyedByProxy, true);
+  assert.match(res.body().toString('hex'), /^[0-9a-f]*$/);
   assert.deepEqual(requested, ['/720.mp4']);
 });
 
@@ -141,7 +144,7 @@ test('rejects empty and HTML bodies and exhausts only authorized lower qualities
     responses: [
       mediaResponse(200, undefined),
       mediaResponse(200, Buffer.from('<!doctype html>')),
-      mediaResponse(200, GOOD)
+      mediaResponse(200, Buffer.from('{"error":"still unavailable"}'))
     ]
   });
   assert.deepEqual(requested, ['/720.mp4', '/480.mp4', '/360.mp4']);
@@ -183,7 +186,7 @@ test('does not request a URL outside the approved host or an unauthorized qualit
   });
   try {
     const res = new TestResponse();
-    await handler.fetchQuality('123', '', '', '720', { headers: {} }, res);
+    await assert.rejects(handler.fetchQuality('123', '', '', '720', { headers: {} }, res), /No authorized MP4 quality/);
     assert.equal(calls, 0);
     assert.equal(res.statusCode, 502);
   } finally {
